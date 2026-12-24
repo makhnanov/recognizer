@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=ru
 - `OPENAI_API_KEY` — your OpenAI API key (required)
 - `WHISPER_MODEL` — transcription model (default: `gpt-4o-transcribe`)
 - `WHISPER_LANGUAGE` — language hint in ISO-639-1 format (optional, e.g. `ru`, `en`)
+- `WHISPER_PROMPT` — style hint sent to the model (optional; by default asks for a verbatim transcript without paraphrasing)
+- `AUDIO_INPUT_DEVICE` — part of the input device name, e.g. `USB PnP` (optional; empty means the system default input, which is often not the microphone you actually speak into)
+
+> If the text comes out empty or nonsensical, check the log. At startup it prints the selected input device, and every take logs `captured Xs, peak level Y`. A peak around `0.02` means the device is recording silence — set `AUDIO_INPUT_DEVICE` to your real microphone.
 
 ### 4. Build
 
@@ -120,7 +124,7 @@ alias rec='/path/to/recognizer'
 ## How It Works
 
 1. Listens for F9 key events via system hooks
-2. Records audio from default microphone to WAV file
+2. Records audio from the selected microphone to WAV file
 3. Sends audio to OpenAI transcription API (configurable model)
 4. Processes text (removes trailing ellipsis, substitutes pointer phrases from `phrases.txt`)
 5. Detects active window type and pastes result via Ctrl+Shift+V (terminals) or Ctrl+V (other apps), preserving original clipboard

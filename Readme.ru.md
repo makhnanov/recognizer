@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=ru
 - `OPENAI_API_KEY` — ваш API-ключ OpenAI (обязательно)
 - `WHISPER_MODEL` — модель транскрипции (по умолчанию: `gpt-4o-transcribe`)
 - `WHISPER_LANGUAGE` — подсказка языка в формате ISO-639-1 (необязательно, например `ru`, `en`)
+- `WHISPER_PROMPT` — подсказка стиля для модели (необязательно; по умолчанию требует дословную расшифровку без перефразирования)
+- `AUDIO_INPUT_DEVICE` — часть названия устройства записи, например `USB PnP` (необязательно; пустое значение означает системное устройство по умолчанию, а это часто не тот микрофон, в который вы говорите)
+
+> Если текст выходит пустым или бессмысленным, посмотрите лог. При запуске печатается выбранное устройство записи, а после каждой записи — `captured Xs, peak level Y`. Пик около `0.02` означает, что устройство пишет тишину — укажите в `AUDIO_INPUT_DEVICE` свой настоящий микрофон.
 
 ### 4. Соберите
 
@@ -121,7 +125,7 @@ alias рек=rec  # для русской раскладки
 ## Как это работает
 
 1. Слушает события клавиши F9 через системные хуки
-2. Записывает аудио с микрофона по умолчанию в WAV-файл
+2. Записывает аудио с выбранного микрофона в WAV-файл
 3. Отправляет аудио в API транскрипции OpenAI (настраиваемая модель)
 4. Обрабатывает текст (убирает многоточие в конце, подставляет указательные фразы из `phrases.txt`)
 5. Определяет тип активного окна и вставляет результат через Ctrl+Shift+V (терминалы) или Ctrl+V (остальные приложения), сохраняя исходный буфер обмена

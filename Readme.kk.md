@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=kk
 - `OPENAI_API_KEY` — сіздің OpenAI API кілтіңіз (міндетті)
 - `WHISPER_MODEL` — транскрипция моделі (әдепкі: `gpt-4o-transcribe`)
 - `WHISPER_LANGUAGE` — тіл кеңесі ISO-639-1 форматында (міндетті емес, мысалы `kk`, `ru`, `en`)
+- `WHISPER_PROMPT` — модельге арналған стиль кеңесі (міндетті емес; әдепкі бойынша қайта тұжырымдаусыз сөзбе-сөз транскрипцияны талап етеді)
+- `AUDIO_INPUT_DEVICE` — жазу құрылғысы атауының бөлігі, мысалы `USB PnP` (міндетті емес; бос мән әдепкі жүйелік құрылғыны білдіреді, ал ол көбіне сіз сөйлейтін микрофон емес)
+
+> Егер мәтін бос немесе мағынасыз шықса, логты қараңыз. Іске қосылғанда таңдалған жазу құрылғысы басып шығарылады, ал әр жазудан кейін — `captured Xs, peak level Y`. Шыңы `0.02` шамасында болса, құрылғы тыныштықты жазып жатыр — `AUDIO_INPUT_DEVICE` ішінде өзіңіздің нақты микрофоныңызды көрсетіңіз.
 
 ### 4. Құрастыру
 
@@ -120,7 +124,7 @@ alias rec='/жол/recognizer'
 ## Бұл қалай жұмыс істейді
 
 1. Жүйелік хуктар арқылы F9 перне оқиғаларын тыңдайды
-2. Әдепкі микрофоннан WAV файлына аудио жазады
+2. Таңдалған микрофоннан WAV файлына аудио жазады
 3. Аудионы OpenAI транскрипция API-ге жібереді (баптауға болатын модель)
 4. Мәтінді өңдейді (соңындағы көп нүктені алып тастайды, `phrases.txt` файлынан нұсқау сөз тіркестерін ауыстырады)
 5. Белсенді терезе түрін анықтап, нәтижені Ctrl+Shift+V (терминалдар) немесе Ctrl+V (басқа қосымшалар) арқылы қояды, бастапқы алмасу буферін сақтайды

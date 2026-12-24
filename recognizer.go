@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,6 +23,9 @@ import (
 
 	"github.com/go-vgo/robotgo"
 	"github.com/gordonklaus/portaudio"
+	"github.com/jezek/xgb"
+	"github.com/jezek/xgb/shape"
+	"github.com/jezek/xgb/xproto"
 	"github.com/joho/godotenv"
 	hook "github.com/robotn/gohook"
 )
@@ -29,38 +34,84 @@ const (
 	SampleRate      = 44100
 	BitsPerSample   = 16
 	NumChannels     = 1
-	InputBufferSize = 64
+	InputBufferSize = 1024
+	InputLatency    = 200 * time.Millisecond
 	BeepBufferSize  = 512
+
+	// Whisper rejects anything shorter than ~0.1s as a corrupted file
+	MinRecordSeconds = 0.1
 	BeepDuration    = 0.25
 	BeepFrequency   = 1046.50 // C6 note
 	F9KeyCode       = 65478
 	APITimeout      = 30 * time.Second
+
+	// Icon shown next to the mouse pointer: microphone, then loading spinner
+	IndicatorSize    = 24   // window side, px
+	IndicatorOutline = 1.25 // black outline width, px
+	IndicatorOffsetX = 7    // gap to the right of the pointer hotspot, px
+	IndicatorOffsetY = 3    // gap above the pointer hotspot, px
+	IndicatorBelow   = 24   // gap below the hotspot when there is no room above, px
+	IndicatorTick    = 16 * time.Millisecond
+
+	SpinnerRadius    = 8.0
+	SpinnerThickness = 3.0
+	SpinnerArc       = 0.7 // visible part of the ring, in revolutions
+	SpinnerFrames    = 48 // frames per revolution
+
+	// gpt-4o-transcribe is an LLM and tends to clean up speech instead of
+	// transcribing it, so it is told explicitly to stay verbatim
+	DefaultPrompt = "Transcribe the audio verbatim, word for word. Do not paraphrase, rephrase, summarize, translate or fix grammar. Keep filler words, repetitions and slang exactly as spoken."
 )
 
 var (
 	OPENAI_API_KEY   string
 	WHISPER_MODEL    string
 	WHISPER_LANGUAGE string
+	WHISPER_PROMPT   string
+
+	TRANSCRIBE_PROVIDER string
+	DEEPGRAM_API_KEY    string
+	DEEPGRAM_MODEL      string
+	DEEPGRAM_LANGUAGE   string
+)
+
+const (
+	ProviderOpenAI   = "openai"
+	ProviderDeepgram = "deepgram"
 )
 
 type WhisperResponse struct {
 	Text string `json:"text"`
 }
 
+type DeepgramResponse struct {
+	Results struct {
+		Channels []struct {
+			Alternatives []struct {
+				Transcript string `json:"transcript"`
+			} `json:"alternatives"`
+		} `json:"channels"`
+	} `json:"results"`
+}
+
 type AudioRecorder struct {
+	device      *portaudio.DeviceInfo
+	sampleRate  int
 	stream      *portaudio.Stream
 	outputFile  *os.File
+	writer      *bufio.Writer
 	recording   bool
 	mutex       sync.Mutex
 	inputBuffer []float32
 	stopChan    chan struct{}
 	doneChan    chan struct{}
 	dataSize    int
+	peak        float32
 }
 
 // WAV header writer
-func writeWavHeader(f *os.File, dataSize int) error {
-	byteRate := SampleRate * NumChannels * BitsPerSample / 8
+func writeWavHeader(f *os.File, dataSize, sampleRate int) error {
+	byteRate := sampleRate * NumChannels * BitsPerSample / 8
 	blockAlign := NumChannels * BitsPerSample / 8
 	chunkSize := 36 + dataSize
 
@@ -73,7 +124,7 @@ func writeWavHeader(f *os.File, dataSize int) error {
 	binary.Write(f, binary.LittleEndian, uint32(16))
 	binary.Write(f, binary.LittleEndian, uint16(1))
 	binary.Write(f, binary.LittleEndian, uint16(NumChannels))
-	binary.Write(f, binary.LittleEndian, uint32(SampleRate))
+	binary.Write(f, binary.LittleEndian, uint32(sampleRate))
 	binary.Write(f, binary.LittleEndian, uint32(byteRate))
 	binary.Write(f, binary.LittleEndian, uint16(blockAlign))
 	binary.Write(f, binary.LittleEndian, uint16(BitsPerSample))
@@ -84,10 +135,35 @@ func writeWavHeader(f *os.File, dataSize int) error {
 	return nil
 }
 
-func NewAudioRecorder() *AudioRecorder {
+// NewAudioRecorder picks the input device and records at its native sample
+// rate — resampling through the ALSA/Pulse plugin only invites overflows
+func NewAudioRecorder(device *portaudio.DeviceInfo) *AudioRecorder {
 	return &AudioRecorder{
+		device:      device,
+		sampleRate:  int(device.DefaultSampleRate),
 		inputBuffer: make([]float32, InputBufferSize),
 	}
+}
+
+// findInputDevice returns the device whose name contains nameFilter, or the
+// system default when the filter is empty
+func findInputDevice(nameFilter string) (*portaudio.DeviceInfo, error) {
+	if nameFilter == "" {
+		return portaudio.DefaultInputDevice()
+	}
+
+	devices, err := portaudio.Devices()
+	if err != nil {
+		return nil, err
+	}
+
+	lower := strings.ToLower(nameFilter)
+	for _, d := range devices {
+		if d.MaxInputChannels > 0 && strings.Contains(strings.ToLower(d.Name), lower) {
+			return d, nil
+		}
+	}
+	return nil, fmt.Errorf("no input device matching %q", nameFilter)
 }
 
 // playBeep plays a short xylophone-like notification sound
@@ -150,9 +226,28 @@ func (ar *AudioRecorder) StartRecording(filename string) error {
 	}
 	ar.outputFile = file
 	ar.dataSize = 0
-	writeWavHeader(file, 0)
+	ar.peak = 0
+	writeWavHeader(file, 0, ar.sampleRate)
+	ar.writer = bufio.NewWriterSize(file, 64*1024)
 
-	stream, err := portaudio.OpenDefaultStream(1, 0, SampleRate, len(ar.inputBuffer), ar.inputBuffer)
+	// A generous suggested latency sizes PortAudio's ring buffer well above one
+	// read block, otherwise every read races the device and overflows
+	latency := ar.device.DefaultHighInputLatency
+	if latency < InputLatency {
+		latency = InputLatency
+	}
+
+	params := portaudio.StreamParameters{
+		Input: portaudio.StreamDeviceParameters{
+			Device:   ar.device,
+			Channels: NumChannels,
+			Latency:  latency,
+		},
+		SampleRate:      float64(ar.sampleRate),
+		FramesPerBuffer: len(ar.inputBuffer),
+	}
+
+	stream, err := portaudio.OpenStream(params, ar.inputBuffer)
 	if err != nil {
 		return err
 	}
@@ -190,17 +285,30 @@ func (ar *AudioRecorder) StopRecording() error {
 	}
 
 	if ar.outputFile != nil {
-		writeWavHeader(ar.outputFile, ar.dataSize)
+		if err := ar.writer.Flush(); err != nil {
+			log.Printf("flush error: %v", err)
+		}
+		writeWavHeader(ar.outputFile, ar.dataSize, ar.sampleRate)
 		ar.outputFile.Close()
 		ar.outputFile = nil
+		ar.writer = nil
 	}
+
+	log.Printf("captured %.2fs, peak level %.3f", ar.Duration(), ar.peak)
 
 	ar.recording = false
 	return nil
 }
 
+// Duration returns the length of the last take in seconds
+func (ar *AudioRecorder) Duration() float64 {
+	return float64(ar.dataSize) / float64(ar.sampleRate*NumChannels*BitsPerSample/8)
+}
+
 func (ar *AudioRecorder) recordingLoop() {
 	defer close(ar.doneChan)
+
+	pcm := make([]byte, len(ar.inputBuffer)*BitsPerSample/8)
 
 	for {
 		select {
@@ -208,20 +316,92 @@ func (ar *AudioRecorder) recordingLoop() {
 			return
 		default:
 			if err := ar.stream.Read(); err != nil {
+				// An overflow only means PortAudio dropped some frames while we
+				// were busy; the stream stays usable, so keep the take going
+				// instead of silently ending up with an empty WAV
 				log.Printf("stream read error: %v", err)
+				if err == portaudio.InputOverflowed {
+					continue
+				}
 				return
 			}
-			for _, sample := range ar.inputBuffer {
-				intSample := int16(sample * 32767)
-				binary.Write(ar.outputFile, binary.LittleEndian, intSample)
-				ar.dataSize += 2
+
+			for i, sample := range ar.inputBuffer {
+				if sample > 1 {
+					sample = 1
+				} else if sample < -1 {
+					sample = -1
+				}
+				if abs := float32(math.Abs(float64(sample))); abs > ar.peak {
+					ar.peak = abs
+				}
+				binary.LittleEndian.PutUint16(pcm[i*2:], uint16(int16(sample*32767)))
 			}
+
+			if _, err := ar.writer.Write(pcm); err != nil {
+				log.Printf("write error: %v", err)
+				return
+			}
+			ar.dataSize += len(pcm)
 		}
 	}
 }
 
-// transcribeAudio sends audio file to OpenAI Whisper API for speech recognition
+// transcribeAudio sends audio file to the configured speech recognition provider
 func transcribeAudio(filename string) (string, error) {
+	if TRANSCRIBE_PROVIDER == ProviderDeepgram {
+		return transcribeDeepgram(filename)
+	}
+	return transcribeOpenAI(filename)
+}
+
+// transcribeDeepgram sends the raw WAV file to Deepgram's pre-recorded API
+func transcribeDeepgram(filename string) (string, error) {
+	audio, err := os.ReadFile(filename)
+	if err != nil {
+		return "", fmt.Errorf("failed to read audio file: %v", err)
+	}
+
+	params := url.Values{}
+	params.Set("model", DEEPGRAM_MODEL)
+	params.Set("language", DEEPGRAM_LANGUAGE)
+	params.Set("smart_format", "true")
+
+	req, err := http.NewRequest("POST", "https://api.deepgram.com/v1/listen?"+params.Encode(), bytes.NewReader(audio))
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %v", err)
+	}
+	req.Header.Set("Authorization", "Token "+DEEPGRAM_API_KEY)
+	req.Header.Set("Content-Type", "audio/wav")
+
+	client := &http.Client{Timeout: APITimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("failed to send request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("failed to read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("Deepgram API error (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	var result DeepgramResponse
+	if err = json.Unmarshal(body, &result); err != nil {
+		return "", fmt.Errorf("failed to parse response: %v", err)
+	}
+	if len(result.Results.Channels) == 0 || len(result.Results.Channels[0].Alternatives) == 0 {
+		return "", fmt.Errorf("Deepgram returned no transcript")
+	}
+
+	return strings.TrimSpace(result.Results.Channels[0].Alternatives[0].Transcript), nil
+}
+
+// transcribeOpenAI sends audio file to OpenAI transcription API
+func transcribeOpenAI(filename string) (string, error) {
 	file, err := os.Open(filename)
 	if err != nil {
 		return "", fmt.Errorf("failed to open audio file: %v", err)
@@ -244,6 +424,10 @@ func transcribeAudio(filename string) (string, error) {
 	if WHISPER_LANGUAGE != "" {
 		writer.WriteField("language", WHISPER_LANGUAGE)
 	}
+	if WHISPER_PROMPT != "" {
+		writer.WriteField("prompt", WHISPER_PROMPT)
+	}
+	writer.WriteField("temperature", "0")
 	writer.Close()
 
 	req, err := http.NewRequest("POST", "https://api.openai.com/v1/audio/transcriptions", &buf)
@@ -352,6 +536,237 @@ func copyToClipboardAndPaste(text string) error {
 	return nil
 }
 
+// startMicIcon shows a microphone next to the mouse pointer while recording
+func startMicIcon() (stop func()) {
+	return startIndicator([][]byte{renderIcon(micDistance)})
+}
+
+// startSpinner shows a loading ring next to the mouse pointer while speech is
+// being recognized
+func startSpinner() (stop func()) {
+	return startIndicator(renderSpinnerFrames())
+}
+
+// startIndicator loops the frames next to the mouse pointer and returns a
+// function that removes them. The pointer itself is left untouched. The
+// indicator is purely cosmetic, so any X11 failure is only logged.
+func startIndicator(frames [][]byte) (stop func()) {
+	stopChan := make(chan struct{})
+	doneChan := make(chan struct{})
+
+	go func() {
+		defer close(doneChan)
+		if err := runIndicator(frames, stopChan); err != nil {
+			log.Printf("indicator error: %v", err)
+		}
+	}()
+
+	return func() {
+		close(stopChan)
+		<-doneChan
+	}
+}
+
+// runIndicator draws the frames in a click-through window that follows the
+// pointer until stopChan is closed
+func runIndicator(frames [][]byte, stopChan <-chan struct{}) error {
+	conn, err := xgb.NewConn()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := shape.Init(conn); err != nil {
+		return err
+	}
+
+	screen := xproto.Setup(conn).DefaultScreen(conn)
+	visual, ok := findARGBVisual(screen)
+	if !ok {
+		return fmt.Errorf("no 32-bit visual")
+	}
+
+	colormap, err := xproto.NewColormapId(conn)
+	if err != nil {
+		return err
+	}
+	if err := xproto.CreateColormapChecked(conn, xproto.ColormapAllocNone, colormap, screen.Root, visual).Check(); err != nil {
+		return err
+	}
+
+	win, err := xproto.NewWindowId(conn)
+	if err != nil {
+		return err
+	}
+	// Override-redirect keeps the window manager from decorating or focusing it
+	if err := xproto.CreateWindowChecked(conn, 32, win, screen.Root, 0, 0, IndicatorSize, IndicatorSize, 0,
+		xproto.WindowClassInputOutput, visual,
+		xproto.CwBackPixel|xproto.CwBorderPixel|xproto.CwOverrideRedirect|xproto.CwColormap,
+		[]uint32{0, 0, 1, uint32(colormap)}).Check(); err != nil {
+		return err
+	}
+
+	// An empty input region lets clicks through to the window below
+	if err := shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, xproto.ClipOrderingUnsorted, win, 0, 0, nil).Check(); err != nil {
+		return err
+	}
+
+	composited := hasCompositor(conn)
+
+	gc, err := xproto.NewGcontextId(conn)
+	if err != nil {
+		return err
+	}
+	if err := xproto.CreateGCChecked(conn, gc, xproto.Drawable(win), 0, nil).Check(); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(IndicatorTick)
+	defer ticker.Stop()
+
+	for i := 0; ; i++ {
+		pointer, err := xproto.QueryPointer(conn, screen.Root).Reply()
+		if err != nil {
+			return err
+		}
+		x, y := indicatorPosition(int(pointer.RootX), int(pointer.RootY), int(screen.WidthInPixels))
+		xproto.ConfigureWindow(conn, win,
+			xproto.ConfigWindowX|xproto.ConfigWindowY|xproto.ConfigWindowStackMode,
+			[]uint32{uint32(x), uint32(y), xproto.StackModeAbove})
+		frame := frames[i%len(frames)]
+		// Without a compositor alpha is ignored, so cut the icon out of the window
+		if !composited {
+			shape.Rectangles(conn, shape.SoSet, shape.SkBounding, xproto.ClipOrderingUnsorted, win, 0, 0, opaquePixels(frame))
+		}
+		if i == 0 {
+			xproto.MapWindow(conn, win)
+		}
+		xproto.PutImage(conn, xproto.ImageFormatZPixmap, xproto.Drawable(win), gc,
+			IndicatorSize, IndicatorSize, 0, 0, 0, 32, frame)
+
+		select {
+		case <-stopChan:
+			return xproto.DestroyWindowChecked(conn, win).Check()
+		case <-ticker.C:
+		}
+	}
+}
+
+// indicatorPosition places the icon above and to the right of the pointer,
+// switching to the left or below when there is no room at the screen edge
+func indicatorPosition(pointerX, pointerY, screenWidth int) (x, y int) {
+	x = pointerX + IndicatorOffsetX
+	if x+IndicatorSize > screenWidth {
+		x = pointerX - IndicatorOffsetX - IndicatorSize
+	}
+	y = pointerY - IndicatorOffsetY - IndicatorSize
+	if y < 0 {
+		y = pointerY + IndicatorBelow
+	}
+	return x, y
+}
+
+func findARGBVisual(screen *xproto.ScreenInfo) (xproto.Visualid, bool) {
+	for _, depth := range screen.AllowedDepths {
+		if depth.Depth != 32 {
+			continue
+		}
+		for _, v := range depth.Visuals {
+			if v.Class == xproto.VisualClassTrueColor {
+				return v.VisualId, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// hasCompositor reports whether a compositing manager owns the default screen
+func hasCompositor(conn *xgb.Conn) bool {
+	name := fmt.Sprintf("_NET_WM_CM_S%d", conn.DefaultScreen)
+	atom, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
+	if err != nil {
+		return false
+	}
+	owner, err := xproto.GetSelectionOwner(conn, atom.Atom).Reply()
+	return err == nil && owner.Owner != xproto.WindowNone
+}
+
+// renderSpinnerFrames draws one revolution of the ring
+func renderSpinnerFrames() [][]byte {
+	const center = IndicatorSize / 2.0
+
+	frames := make([][]byte, SpinnerFrames)
+	for f := range frames {
+		sin, cos := math.Sincos(2 * math.Pi * float64(f) / SpinnerFrames)
+		frames[f] = renderIcon(func(x, y float64) float64 {
+			dx, dy := x-center, y-center
+			// Rotate the pixel back instead of rotating the arc
+			return arcDistance(dx*cos+dy*sin, dy*cos-dx*sin, SpinnerRadius, math.Pi*SpinnerArc) - SpinnerThickness/2
+		})
+	}
+	return frames
+}
+
+// micDistance is the signed distance to a microphone: a capsule in a U-shaped
+// holder on a stand
+func micDistance(x, y float64) float64 {
+	const (
+		center = IndicatorSize / 2.0
+		stroke = 0.9 // half of the holder line width
+	)
+	capsule := segmentDistance(x, y, center, 6.5, center, 10.5) - 3.2
+	holder := arcDistance(y-10.5, x-center, 5.8, math.Pi/2) - stroke
+	stem := segmentDistance(x, y, center, 16.3, center, 19.8) - stroke
+	base := segmentDistance(x, y, 8.5, 19.8, 15.5, 19.8) - stroke
+	return min(capsule, holder, stem, base)
+}
+
+// arcDistance returns the distance to an arc around the origin that spans
+// halfAngle to both sides of the positive x axis
+func arcDistance(x, y, radius, halfAngle float64) float64 {
+	if math.Abs(math.Atan2(y, x)) <= halfAngle {
+		return math.Abs(math.Hypot(x, y) - radius)
+	}
+	sin, cos := math.Sincos(halfAngle)
+	return math.Hypot(x-radius*cos, math.Abs(y)-radius*sin)
+}
+
+// segmentDistance returns the distance from (x, y) to a line segment
+func segmentDistance(x, y, x1, y1, x2, y2 float64) float64 {
+	dx, dy := x2-x1, y2-y1
+	t := ((x-x1)*dx + (y-y1)*dy) / (dx*dx + dy*dy)
+	t = max(0, min(1, t))
+	return math.Hypot(x-x1-t*dx, y-y1-t*dy)
+}
+
+// renderIcon draws a white shape with a black outline, readable on any
+// background, as premultiplied BGRA. distance is negative inside the shape.
+func renderIcon(distance func(x, y float64) float64) []byte {
+	img := make([]byte, IndicatorSize*IndicatorSize*4)
+	for y := 0; y < IndicatorSize; y++ {
+		for x := 0; x < IndicatorSize; x++ {
+			d := distance(float64(x)+0.5, float64(y)+0.5)
+			white := byte(255 * max(0, min(1, 0.5-d)))
+			alpha := byte(255 * max(0, min(1, 0.5+IndicatorOutline-d)))
+			copy(img[(y*IndicatorSize+x)*4:], []byte{white, white, white, alpha})
+		}
+	}
+	return img
+}
+
+// opaquePixels returns the mostly visible pixels of a frame as 1x1 rectangles
+func opaquePixels(img []byte) []xproto.Rectangle {
+	var rects []xproto.Rectangle
+	for i := 0; i < len(img)/4; i++ {
+		if img[i*4+3] >= 128 {
+			rects = append(rects, xproto.Rectangle{
+				X: int16(i % IndicatorSize), Y: int16(i / IndicatorSize), Width: 1, Height: 1,
+			})
+		}
+	}
+	return rects
+}
+
 func main() {
 	execPath, err := os.Executable()
 	if err != nil {
@@ -364,8 +779,38 @@ func main() {
 	}
 
 	OPENAI_API_KEY = os.Getenv("OPENAI_API_KEY")
-	if OPENAI_API_KEY == "" {
-		log.Fatal("OPENAI_API_KEY not set")
+	DEEPGRAM_API_KEY = os.Getenv("DEEPGRAM_API_KEY")
+
+	// Without an explicit choice, a Deepgram key is enough to switch to Deepgram
+	TRANSCRIBE_PROVIDER = strings.ToLower(os.Getenv("TRANSCRIBE_PROVIDER"))
+	if TRANSCRIBE_PROVIDER == "" {
+		TRANSCRIBE_PROVIDER = ProviderOpenAI
+		if DEEPGRAM_API_KEY != "" {
+			TRANSCRIBE_PROVIDER = ProviderDeepgram
+		}
+	}
+	switch TRANSCRIBE_PROVIDER {
+	case ProviderOpenAI:
+		if OPENAI_API_KEY == "" {
+			log.Fatal("OPENAI_API_KEY not set")
+		}
+	case ProviderDeepgram:
+		if DEEPGRAM_API_KEY == "" {
+			log.Fatal("DEEPGRAM_API_KEY not set")
+		}
+	default:
+		log.Fatalf("unknown TRANSCRIBE_PROVIDER %q", TRANSCRIBE_PROVIDER)
+	}
+	log.Printf("speech recognition provider: %s", TRANSCRIBE_PROVIDER)
+
+	DEEPGRAM_MODEL = os.Getenv("DEEPGRAM_MODEL")
+	if DEEPGRAM_MODEL == "" {
+		DEEPGRAM_MODEL = "nova-3"
+	}
+
+	DEEPGRAM_LANGUAGE = os.Getenv("DEEPGRAM_LANGUAGE")
+	if DEEPGRAM_LANGUAGE == "" {
+		DEEPGRAM_LANGUAGE = "multi"
 	}
 
 	WHISPER_MODEL = os.Getenv("WHISPER_MODEL")
@@ -375,6 +820,11 @@ func main() {
 
 	WHISPER_LANGUAGE = os.Getenv("WHISPER_LANGUAGE")
 
+	WHISPER_PROMPT = os.Getenv("WHISPER_PROMPT")
+	if WHISPER_PROMPT == "" {
+		WHISPER_PROMPT = DefaultPrompt
+	}
+
 	portaudio.Initialize()
 	defer portaudio.Terminate()
 
@@ -383,8 +833,15 @@ func main() {
 		log.Fatalf("failed to create .voices dir: %v", err)
 	}
 
-	recorder := NewAudioRecorder()
+	device, err := findInputDevice(os.Getenv("AUDIO_INPUT_DEVICE"))
+	if err != nil {
+		log.Fatalf("failed to find input device: %v", err)
+	}
+	log.Printf("input device: %s (%s, %.0f Hz)", device.Name, device.HostApi.Name, device.DefaultSampleRate)
+
+	recorder := NewAudioRecorder(device)
 	var currentFilename string
+	var stopMicIcon func()
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
@@ -406,17 +863,28 @@ loop:
 				log.Printf("recording: %s", currentFilename)
 				if err := recorder.StartRecording(currentFilename); err != nil {
 					log.Printf("start error: %v", err)
+				} else {
+					stopMicIcon = startMicIcon()
 				}
 			}
 			if ev.Kind == hook.KeyUp && ev.Rawcode == F9KeyCode && recorder.recording {
 				log.Print("stopped")
+				stopMicIcon()
 				if err := recorder.StopRecording(); err != nil {
 					log.Printf("stop error: %v", err)
 					continue
 				}
+				stopSpinner := startSpinner()
 				playBeep()
 
+				if recorder.Duration() < MinRecordSeconds {
+					log.Printf("recording too short (%.2fs), skipping", recorder.Duration())
+					stopSpinner()
+					continue
+				}
+
 				text, err := transcribeAudio(currentFilename)
+				stopSpinner()
 				if err != nil {
 					log.Printf("transcribe error: %v", err)
 					continue

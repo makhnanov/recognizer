@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=ja
 - `OPENAI_API_KEY` — OpenAI APIキー（必須）
 - `WHISPER_MODEL` — 文字起こしモデル（デフォルト: `gpt-4o-transcribe`）
 - `WHISPER_LANGUAGE` — ISO-639-1形式の言語ヒント（任意、例: `ja`、`en`）
+- `WHISPER_PROMPT` — モデルに送るスタイル指示（任意。デフォルトでは言い換えをせず、話した通りの文字起こしを要求します）
+- `AUDIO_INPUT_DEVICE` — 入力デバイス名の一部。例: `USB PnP`（任意。空の場合はシステムの既定の入力デバイスが使われますが、それは実際に話しかけるマイクではないことがよくあります）
+
+> 文字起こしが空になったり意味不明になったりする場合は、ログを確認してください。起動時に選択された入力デバイスが表示され、録音ごとに `captured Xs, peak level Y` が出力されます。ピークが `0.02` 程度なら無音を録音しています。`AUDIO_INPUT_DEVICE` に実際のマイクを指定してください。
 
 ### 4. ビルド
 
@@ -120,7 +124,7 @@ alias rec='/path/to/recognizer'
 ## 仕組み
 
 1. システムフックを通じてF9キーイベントを監視
-2. デフォルトマイクロフォンからWAVファイルに音声を録音
+2. 選択したマイクロフォンからWAVファイルに音声を録音
 3. 音声をOpenAI文字起こしAPIに送信（設定可能なモデル）
 4. テキストを処理（末尾の省略記号を削除、`phrases.txt`からポインターフレーズを置換）
 5. アクティブウィンドウの種類を検出し、Ctrl+Shift+V（ターミナル）またはCtrl+V（その他）で結果を貼り付け、元のクリップボードを保持

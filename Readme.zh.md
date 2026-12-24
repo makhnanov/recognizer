@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=zh
 - `OPENAI_API_KEY` — 您的OpenAI API密钥（必需）
 - `WHISPER_MODEL` — 转录模型（默认：`gpt-4o-transcribe`）
 - `WHISPER_LANGUAGE` — ISO-639-1格式的语言提示（可选，例如`zh`、`en`）
+- `WHISPER_PROMPT` — 发送给模型的风格提示（可选；默认要求逐字转录，不改写）
+- `AUDIO_INPUT_DEVICE` — 输入设备名称的一部分，例如 `USB PnP`（可选；留空表示使用系统默认输入设备，而它往往不是你实际对着说话的麦克风）
+
+> 如果转录结果为空或毫无意义，请查看日志。启动时会打印所选的输入设备，每次录音后会输出 `captured Xs, peak level Y`。峰值在 `0.02` 左右说明设备录到的是静音——请将 `AUDIO_INPUT_DEVICE` 设置为你真正的麦克风。
 
 ### 4. 构建
 
@@ -120,7 +124,7 @@ alias rec='/path/to/recognizer'
 ## 工作原理
 
 1. 通过系统钩子监听F9键事件
-2. 从默认麦克风录制音频到WAV文件
+2. 从所选麦克风录制音频到WAV文件
 3. 将音频发送到OpenAI转录API（可配置模型）
 4. 处理文本（删除末尾省略号，替换`phrases.txt`中的指示短语）
 5. 检测活动窗口类型，通过Ctrl+Shift+V（终端）或Ctrl+V（其他应用）粘贴结果，保留原始剪贴板

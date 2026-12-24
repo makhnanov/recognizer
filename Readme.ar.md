@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=ar
 - `OPENAI_API_KEY` — مفتاح OpenAI API الخاص بك (مطلوب)
 - `WHISPER_MODEL` — نموذج النسخ (الافتراضي: `gpt-4o-transcribe`)
 - `WHISPER_LANGUAGE` — تلميح اللغة بتنسيق ISO-639-1 (اختياري، مثل `ar`، `en`)
+- `WHISPER_PROMPT` — تلميح الأسلوب المُرسل إلى النموذج (اختياري؛ افتراضيًا يطلب نسخًا حرفيًا دون إعادة صياغة)
+- `AUDIO_INPUT_DEVICE` — جزء من اسم جهاز الإدخال، مثل `USB PnP` (اختياري؛ القيمة الفارغة تعني جهاز الإدخال الافتراضي للنظام، وهو غالبًا ليس الميكروفون الذي تتحدث فيه فعلًا)
+
+> إذا خرج النص فارغًا أو غير مفهوم، راجع السجل. عند التشغيل يُطبع جهاز الإدخال المختار، وبعد كل تسجيل يُطبع `captured Xs, peak level Y`. قيمة ذروة حوالي `0.02` تعني أن الجهاز يسجل صمتًا — اضبط `AUDIO_INPUT_DEVICE` على الميكروفون الحقيقي لديك.
 
 ### 4. البناء
 
@@ -120,7 +124,7 @@ alias rec='/path/to/recognizer'
 ## كيف يعمل
 
 1. يستمع لأحداث مفتاح F9 عبر خطافات النظام
-2. يسجل الصوت من الميكروفون الافتراضي إلى ملف WAV
+2. يسجل الصوت من الميكروفون المحدد إلى ملف WAV
 3. يرسل الصوت إلى API نسخ OpenAI (نموذج قابل للتكوين)
 4. يعالج النص (يزيل النقاط الثلاث في النهاية، يستبدل العبارات الإشارية من `phrases.txt`)
 5. يكتشف نوع النافذة النشطة ويلصق النتيجة عبر Ctrl+Shift+V (الطرفيات) أو Ctrl+V (التطبيقات الأخرى)، مع الحفاظ على الحافظة الأصلية

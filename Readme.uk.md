@@ -30,10 +30,10 @@
 
 ```bash
 # Ubuntu/Debian
-sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev
+sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel
+sudo dnf install portaudio-devel libX11-devel libXtst-devel libXinerama-devel libXcursor-devel libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch
 sudo pacman -S portaudio libx11 libxtst libxinerama libxcursor libxkbcommon
@@ -60,6 +60,10 @@ WHISPER_LANGUAGE=uk
 - `OPENAI_API_KEY` — ваш API-ключ OpenAI (обов'язково)
 - `WHISPER_MODEL` — модель транскрипції (за замовчуванням: `gpt-4o-transcribe`)
 - `WHISPER_LANGUAGE` — підказка мови у форматі ISO-639-1 (необов'язково, наприклад `uk`, `en`)
+- `WHISPER_PROMPT` — підказка стилю для моделі (необов'язково; за замовчуванням вимагає дослівну розшифровку без перефразування)
+- `AUDIO_INPUT_DEVICE` — частина назви пристрою запису, наприклад `USB PnP` (необов'язково; порожнє значення означає системний пристрій за замовчуванням, а це часто не той мікрофон, у який ви говорите)
+
+> Якщо текст виходить порожнім або безглуздим, подивіться лог. Під час запуску друкується вибраний пристрій запису, а після кожного запису — `captured Xs, peak level Y`. Пік близько `0.02` означає, що пристрій пише тишу — вкажіть у `AUDIO_INPUT_DEVICE` свій справжній мікрофон.
 
 ### 4. Зберіть
 
@@ -120,7 +124,7 @@ alias rec='/шлях/до/recognizer'
 ## Як це працює
 
 1. Слухає події клавіші F9 через системні хуки
-2. Записує аудіо з мікрофона за замовчуванням у WAV-файл
+2. Записує аудіо з обраного мікрофона у WAV-файл
 3. Надсилає аудіо до API транскрипції OpenAI (налаштовувана модель)
 4. Обробляє текст (прибирає три крапки в кінці, підставляє вказівні фрази з `phrases.txt`)
 5. Визначає тип активного вікна і вставляє результат через Ctrl+Shift+V (термінали) або Ctrl+V (інші програми), зберігаючи вихідний буфер обміну
