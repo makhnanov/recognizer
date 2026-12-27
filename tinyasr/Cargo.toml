@@ -1,0 +1,15 @@
+[package]
+name = "tinyasr-helper"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Keeps a TinyASR model loaded and transcribes WAV files for recognizer"
+
+# The engine checkout is made by scripts/install-tinyasr.sh
+[dependencies]
+tinyasr = { path = "../.tinyasr/engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

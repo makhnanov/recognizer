@@ -65,6 +65,26 @@ WHISPER_LANGUAGE=ru
 
 > If the text comes out empty or nonsensical, check the log. At startup it prints the selected input device, and every take logs `captured Xs, peak level Y`. A peak around `0.02` means the device is recording silence — set `AUDIO_INPUT_DEVICE` to your real microphone.
 
+#### Offline recognition (TinyASR)
+
+[TinyASR](https://github.com/dkaraush/tinyasr) is Telegram's offline speech recognition: no API key, and the audio never leaves your computer. It runs on the CPU and needs [Rust](https://rustup.rs) to build:
+
+```bash
+./scripts/install-tinyasr.sh
+```
+
+Then set in `.env`:
+
+```
+TRANSCRIBE_PROVIDER=tinyasr
+TINYASR_LANGUAGE=ru
+```
+
+- `TINYASR_LANGUAGE` — exactly one language (default: `ru`); the default model knows `ru`, `en` and `uk`
+- `TINYASR_MODEL` — model name (default: `en-ru-uk`). For other languages pass a name from the [model list](https://github.com/dkaraush/tinyasr/tree/main/models) to the install script, e.g. `./scripts/install-tinyasr.sh kk-ky`
+
+Very short takes (a single word) may come out empty. TinyASR and `tinyasr/` are licensed under GPL-3.0-or-later and run as a separate process.
+
 ### 4. Build
 
 ```bash

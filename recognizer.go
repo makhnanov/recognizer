@@ -16,6 +16,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -73,11 +75,17 @@ var (
 	DEEPGRAM_API_KEY    string
 	DEEPGRAM_MODEL      string
 	DEEPGRAM_LANGUAGE   string
+
+	tinyASR *TinyASR
 )
 
 const (
 	ProviderOpenAI   = "openai"
 	ProviderDeepgram = "deepgram"
+	ProviderTinyASR  = "tinyasr"
+
+	// Measured on an 18-core CPU: more threads make short takes slower
+	TinyASRMaxThreads = 4
 )
 
 type WhisperResponse struct {
@@ -349,10 +357,133 @@ func (ar *AudioRecorder) recordingLoop() {
 
 // transcribeAudio sends audio file to the configured speech recognition provider
 func transcribeAudio(filename string) (string, error) {
-	if TRANSCRIBE_PROVIDER == ProviderDeepgram {
+	switch TRANSCRIBE_PROVIDER {
+	case ProviderTinyASR:
+		return tinyASR.Transcribe(filename)
+	case ProviderDeepgram:
 		return transcribeDeepgram(filename)
 	}
 	return transcribeOpenAI(filename)
+}
+
+// TinyASR runs Telegram's offline speech recognition in a helper process that
+// keeps the model loaded between takes (see tinyasr/src/main.rs)
+type TinyASR struct {
+	command []string
+	timeout time.Duration
+	mutex   sync.Mutex
+	process *exec.Cmd // nil when the helper is not running
+	stdin   io.WriteCloser
+	stdout  *bufio.Reader
+}
+
+// NewTinyASR checks that scripts/install-tinyasr.sh has been run
+func NewTinyASR(dir, model, language string) (*TinyASR, error) {
+	command := []string{
+		filepath.Join(dir, "tinyasr-helper"),
+		filepath.Join(dir, model+".tzf"),
+		filepath.Join(dir, "silero_vad.onnx"),
+	}
+	for _, file := range command {
+		if _, err := os.Stat(file); err != nil {
+			return nil, fmt.Errorf("%v (run scripts/install-tinyasr.sh)", err)
+		}
+	}
+	threads := min(runtime.NumCPU(), TinyASRMaxThreads)
+	command = append(command, language, strconv.Itoa(threads))
+	return &TinyASR{command: command, timeout: APITimeout}, nil
+}
+
+// Start loads the model unless the helper is already running
+func (t *TinyASR) Start() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.start()
+}
+
+func (t *TinyASR) start() error {
+	if t.process != nil {
+		return nil
+	}
+
+	// The helper exits by itself when its stdin closes, i.e. together with us
+	cmd := exec.Command(t.command[0], t.command[1:]...)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start TinyASR: %v", err)
+	}
+	t.process, t.stdin, t.stdout = cmd, stdin, bufio.NewReader(stdout)
+
+	reply, err := t.readLine()
+	if err != nil {
+		return err
+	}
+	if reply != "READY" {
+		t.stop()
+		return fmt.Errorf("TinyASR failed to load: %s", strings.TrimPrefix(reply, "ERR "))
+	}
+	return nil
+}
+
+// stop kills the helper; the next take starts a new one
+func (t *TinyASR) stop() {
+	t.process.Process.Kill()
+	t.process.Wait()
+	t.process = nil
+}
+
+// readLine returns the next reply; a helper that died or hung is stopped
+func (t *TinyASR) readLine() (string, error) {
+	process := t.process.Process
+	timer := time.AfterFunc(t.timeout, func() { process.Kill() })
+	line, err := t.stdout.ReadString('\n')
+	if inTime := timer.Stop(); err != nil {
+		t.stop()
+		if !inTime {
+			return "", fmt.Errorf("TinyASR did not answer in %v", t.timeout)
+		}
+		return "", fmt.Errorf("TinyASR exited unexpectedly: %v", err)
+	}
+	return strings.TrimSuffix(line, "\n"), nil
+}
+
+// Transcribe returns the text of a WAV file
+func (t *TinyASR) Transcribe(filename string) (string, error) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	if err := t.start(); err != nil {
+		return "", err
+	}
+	if _, err := fmt.Fprintln(t.stdin, filename); err != nil {
+		// It died since the last take: give it one fresh start
+		t.stop()
+		if err := t.start(); err != nil {
+			return "", err
+		}
+		if _, err := fmt.Fprintln(t.stdin, filename); err != nil {
+			t.stop()
+			return "", fmt.Errorf("failed to send audio to TinyASR: %v", err)
+		}
+	}
+
+	reply, err := t.readLine()
+	if err != nil {
+		return "", err
+	}
+	text, ok := strings.CutPrefix(reply, "OK ")
+	if !ok {
+		return "", fmt.Errorf("TinyASR error: %s", strings.TrimPrefix(reply, "ERR "))
+	}
+	return strings.TrimSpace(text), nil
 }
 
 // transcribeDeepgram sends the raw WAV file to Deepgram's pre-recorded API
@@ -798,6 +929,26 @@ func main() {
 		if DEEPGRAM_API_KEY == "" {
 			log.Fatal("DEEPGRAM_API_KEY not set")
 		}
+	case ProviderTinyASR:
+		model := os.Getenv("TINYASR_MODEL")
+		if model == "" {
+			model = "en-ru-uk"
+		}
+		language := os.Getenv("TINYASR_LANGUAGE")
+		if language == "" {
+			language = "ru"
+		}
+		if tinyASR, err = NewTinyASR(filepath.Join(execDir, ".tinyasr"), model, language); err != nil {
+			log.Fatalf("TinyASR is not installed: %v", err)
+		}
+		// Load the model in advance so that the first take is fast too
+		go func() {
+			if err := tinyASR.Start(); err != nil {
+				log.Print(err)
+				return
+			}
+			log.Printf("TinyASR ready: model %s, language %s", model, language)
+		}()
 	default:
 		log.Fatalf("unknown TRANSCRIBE_PROVIDER %q", TRANSCRIBE_PROVIDER)
 	}
@@ -890,6 +1041,9 @@ loop:
 					continue
 				}
 				log.Printf("text: %s", text)
+				if text == "" {
+					continue
+				}
 
 				// Remove trailing ellipsis
 				textToInsert := text

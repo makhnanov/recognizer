@@ -4,23 +4,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Recognizer is a Linux voice-to-text input tool written in Go. Hold F9, speak, release, and transcribed text is pasted at cursor position. It uses Deepgram or the OpenAI transcription API for speech recognition and PortAudio for audio capture.
+Recognizer is a Linux voice-to-text input tool written in Go. Hold F9, speak, release, and transcribed text is pasted at cursor position. It uses TinyASR (offline), Deepgram or the OpenAI transcription API for speech recognition and PortAudio for audio capture.
 
 ## Build & Run Commands
 
 - `make` — build and run (installs deps, compiles, launches)
 - `make build` — compile binary only
 - `make install` — run `go mod tidy`
+- `scripts/install-tinyasr.sh [model]` — fetch the pinned TinyASR engine and model into `.tinyasr/` and build the helper
+- `go test ./...` — Go tests; `TINYASR_TEST_WAV=<file.wav>` also runs the real model
+- `cargo test --release --manifest-path tinyasr/Cargo.toml --target-dir .tinyasr/target` — helper tests
 - `make clean` — remove binary and recorded WAV files from `.voices/`
 - `go build -o recognizer recognizer.go` — manual build
 
 ## Configuration
 
 The app loads `.env` from the executable's directory (not CWD). Required variables:
-- `TRANSCRIBE_PROVIDER` — `deepgram` or `openai` (optional; empty means Deepgram when `DEEPGRAM_API_KEY` is set, otherwise OpenAI)
+- `TRANSCRIBE_PROVIDER` — `tinyasr`, `deepgram` or `openai` (optional; empty means Deepgram when `DEEPGRAM_API_KEY` is set, otherwise OpenAI)
 - `DEEPGRAM_API_KEY` — Deepgram API key (required for Deepgram)
 - `DEEPGRAM_MODEL` — optional, defaults to `nova-3`
 - `DEEPGRAM_LANGUAGE` — optional, defaults to `multi` (mixed languages); `ru` for Russian only
+- `TINYASR_MODEL`, `TINYASR_LANGUAGE` — optional, default to `en-ru-uk` and `ru`; exactly one language
 - `OPENAI_API_KEY` — OpenAI API key (required for OpenAI)
 - `WHISPER_LANGUAGE` — language hint for Whisper (optional, e.g. `ru`)
 - `WHISPER_PROMPT` — style hint passed to the model (optional; defaults to `DefaultPrompt`, which demands a verbatim transcript)
@@ -37,10 +41,12 @@ sudo apt install portaudio19-dev libx11-dev libxtst-dev libxinerama-dev libxcurs
 
 ## Architecture
 
-Single-file Go application (`recognizer.go`) with no internal packages. All logic is in one file:
+Single-file Go application (`recognizer.go`) with no internal packages, plus a small Rust helper for TinyASR (`tinyasr/`):
 
 - **AudioRecorder struct** — manages PortAudio stream, writes PCM data to WAV files in `.voices/` directory. Uses goroutine with stop/done channels for recording loop. Records at the device's native sample rate through a buffered writer; `Input overflowed` is logged but does not abort the take.
-- **transcribeAudio()** — dispatches to `transcribeDeepgram()` (raw WAV POST) or `transcribeOpenAI()` (multipart POST), returns transcribed text.
+- **transcribeAudio()** — dispatches to `TinyASR.Transcribe()`, `transcribeDeepgram()` (raw WAV POST) or `transcribeOpenAI()` (multipart POST), returns transcribed text.
+- **TinyASR struct** — owns the helper process that keeps the model loaded; one WAV path per stdin line, one `OK <text>` / `ERR <reason>` line back. Restarted on the next take if it died or hung. A separate process because TinyASR is GPL and recognizer is MIT.
+- **tinyasr/src/main.rs** — the helper: parses the WAV, resamples to 16 kHz, pads it with faint noise (without it short phrases are dropped; pure zeros work worse), runs the engine.
 - **copyToClipboardAndPaste()** — saves current clipboard, writes text to clipboard, simulates Ctrl+V, then restores original clipboard.
 - **replacePointerPhrases()** — substitutes Russian pointer phrases ("вот это", etc.) with current clipboard content. Checks case-insensitive, replaces in original/capitalized/uppercase forms.
 - **playBeep()** — generates a synthesized xylophone sound (C6 note with harmonics and exponential decay) via PortAudio.

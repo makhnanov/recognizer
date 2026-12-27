@@ -65,6 +65,26 @@ WHISPER_LANGUAGE=ru
 
 > Если текст выходит пустым или бессмысленным, посмотрите лог. При запуске печатается выбранное устройство записи, а после каждой записи — `captured Xs, peak level Y`. Пик около `0.02` означает, что устройство пишет тишину — укажите в `AUDIO_INPUT_DEVICE` свой настоящий микрофон.
 
+#### Распознавание без интернета (TinyASR)
+
+[TinyASR](https://github.com/dkaraush/tinyasr) — офлайн-распознавание речи от Telegram: API-ключ не нужен, звук не покидает компьютер. Работает на процессоре, для сборки нужен [Rust](https://rustup.rs):
+
+```bash
+./scripts/install-tinyasr.sh
+```
+
+Затем укажите в `.env`:
+
+```
+TRANSCRIBE_PROVIDER=tinyasr
+TINYASR_LANGUAGE=ru
+```
+
+- `TINYASR_LANGUAGE` — ровно один язык (по умолчанию `ru`); модель по умолчанию знает `ru`, `en` и `uk`
+- `TINYASR_MODEL` — имя модели (по умолчанию `en-ru-uk`). Для других языков передайте скрипту установки имя из [списка моделей](https://github.com/dkaraush/tinyasr/tree/main/models), например `./scripts/install-tinyasr.sh kk-ky`
+
+Очень короткие записи (одно слово) могут распознаться как пустые. TinyASR и `tinyasr/` распространяются по лицензии GPL-3.0-or-later и работают отдельным процессом.
+
 ### 4. Соберите
 
 ```bash

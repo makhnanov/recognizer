@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- Offline speech recognition with Telegram's TinyASR (`TRANSCRIBE_PROVIDER=tinyasr`, `TINYASR_MODEL`, `TINYASR_LANGUAGE`), installed by `scripts/install-tinyasr.sh`
 - Deepgram speech recognition (`TRANSCRIBE_PROVIDER`, `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL`, `DEEPGRAM_LANGUAGE`); OpenAI remains available
 - Multilingual README support (English, Russian, Ukrainian, Kazakh, Japanese, Chinese, Arabic)
 - Configurable transcription language via `WHISPER_LANGUAGE` environment variable
@@ -23,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Audio is recorded at the input device's native sample rate instead of a fixed 44100 Hz
 
 ### Fixed
+- An empty transcript is no longer pasted
 - Recording silently produced near-empty WAV files: samples were written one `binary.Write` call at a time, which could not keep up with the stream and caused `Input overflowed`; PCM is now buffered
 - An `Input overflowed` error no longer aborts the take — it is logged and recording continues
 - Input stream is opened with explicit device parameters and a 200ms suggested latency, so PortAudio's ring buffer is large enough for one read block
