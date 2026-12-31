@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Icon next to the mouse pointer: a microphone while recording, a loading spinner while speech is being recognized
 - Input device selection via `AUDIO_INPUT_DEVICE` environment variable; the selected device is logged at startup
 - Recording diagnostics: captured duration and peak level are logged after every take, and takes shorter than 0.1s are no longer sent to the API
+- `AUDIO_INPUT_DEVICE` also accepts a USB ID (e.g. `08bb:2902`) to tell apart sound cards with equal names
 
 ### Changed
 - Extracted magic numbers into named constants for better maintainability
@@ -24,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Audio is recorded at the input device's native sample rate instead of a fixed 44100 Hz
 
 ### Fixed
+- The app no longer hangs (F9 dead, one CPU core at 100%) when the USB microphone is reset while recording: a silent stream is reopened, and stopping never blocks on it
 - An empty transcript is no longer pasted
 - Recording silently produced near-empty WAV files: samples were written one `binary.Write` call at a time, which could not keep up with the stream and caused `Input overflowed`; PCM is now buffered
 - An `Input overflowed` error no longer aborts the take — it is logged and recording continues

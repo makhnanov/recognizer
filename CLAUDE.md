@@ -28,7 +28,7 @@ The app loads `.env` from the executable's directory (not CWD). Required variabl
 - `OPENAI_API_KEY` — OpenAI API key (required for OpenAI)
 - `WHISPER_LANGUAGE` — language hint for Whisper (optional, e.g. `ru`)
 - `WHISPER_PROMPT` — style hint passed to the model (optional; defaults to `DefaultPrompt`, which demands a verbatim transcript)
-- `AUDIO_INPUT_DEVICE` — substring of the input device name (optional; empty means the system default input device, which is often not the microphone you actually speak into). The chosen device is logged at startup.
+- `AUDIO_INPUT_DEVICE` — substring of the input device name or a USB ID such as `08bb:2902`, for cards with equal names (optional; empty means the system default input device, which is often not the microphone you actually speak into). The chosen device is logged at startup.
 
 Copy `.env.example` to `.env` to get started.
 

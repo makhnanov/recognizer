@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -39,6 +40,14 @@ const (
 	InputBufferSize = 1024
 	InputLatency    = 200 * time.Millisecond
 	BeepBufferSize  = 512
+
+	// A USB microphone may be reset by the kernel while the stream is open;
+	// no samples for this long means the stream is dead and must be reopened
+	InputStallTimeout = 700 * time.Millisecond
+	InputPollInterval = 5 * time.Millisecond
+	InputCloseTimeout = time.Second
+	InputReopenDelay  = 200 * time.Millisecond // the device is busy while it resets
+	InputMaxReopens   = 10                     // in a row, without any samples in between
 
 	// Whisper rejects anything shorter than ~0.1s as a corrupted file
 	MinRecordSeconds = 0.1
@@ -102,10 +111,19 @@ type DeepgramResponse struct {
 	} `json:"results"`
 }
 
+// inputStream is the part of portaudio.Stream the recorder needs
+type inputStream interface {
+	AvailableToRead() (int, error)
+	Read() error
+	Abort() error
+	Close() error
+}
+
 type AudioRecorder struct {
 	device      *portaudio.DeviceInfo
 	sampleRate  int
-	stream      *portaudio.Stream
+	openStream  func() (inputStream, error) // opens and starts the stream
+	stream      inputStream
 	outputFile  *os.File
 	writer      *bufio.Writer
 	recording   bool
@@ -146,15 +164,86 @@ func writeWavHeader(f *os.File, dataSize, sampleRate int) error {
 // NewAudioRecorder picks the input device and records at its native sample
 // rate — resampling through the ALSA/Pulse plugin only invites overflows
 func NewAudioRecorder(device *portaudio.DeviceInfo) *AudioRecorder {
-	return &AudioRecorder{
+	ar := &AudioRecorder{
 		device:      device,
 		sampleRate:  int(device.DefaultSampleRate),
 		inputBuffer: make([]float32, InputBufferSize),
 	}
+	ar.openStream = ar.openDeviceStream
+	return ar
 }
 
-// findInputDevice returns the device whose name contains nameFilter, or the
-// system default when the filter is empty
+func (ar *AudioRecorder) openDeviceStream() (inputStream, error) {
+	// A generous suggested latency sizes PortAudio's ring buffer well above one
+	// read block, otherwise every read races the device and overflows
+	latency := ar.device.DefaultHighInputLatency
+	if latency < InputLatency {
+		latency = InputLatency
+	}
+
+	stream, err := portaudio.OpenStream(portaudio.StreamParameters{
+		Input: portaudio.StreamDeviceParameters{
+			Device:   ar.device,
+			Channels: NumChannels,
+			Latency:  latency,
+		},
+		SampleRate:      float64(ar.sampleRate),
+		FramesPerBuffer: len(ar.inputBuffer),
+	}, ar.inputBuffer)
+	if err != nil {
+		return nil, err
+	}
+	if err := stream.Start(); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	return stream, nil
+}
+
+// closeStream drops the current stream. Closing a dead device may block inside
+// PortAudio, so it is given limited time and then left behind
+func (ar *AudioRecorder) closeStream() {
+	if ar.stream == nil {
+		return
+	}
+	stream := ar.stream
+	ar.stream = nil
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		stream.Abort()
+		stream.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(InputCloseTimeout):
+		log.Print("input stream did not close in time, leaving it behind")
+	}
+}
+
+var (
+	usbIDPattern  = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{4}$`)
+	alsaHwPattern = regexp.MustCompile(`\(hw:(\d+),\d+\)`)
+)
+
+// matchesInputDevice compares a PortAudio device name with a lower-case filter:
+// a USB ID (vendor:product) or a part of the name. The ID tells apart cards
+// with equal names, whose ALSA numbers change from boot to boot
+func matchesInputDevice(name, filter, asoundDir string) bool {
+	if !usbIDPattern.MatchString(filter) {
+		return strings.Contains(strings.ToLower(name), filter)
+	}
+	hw := alsaHwPattern.FindStringSubmatch(name)
+	if hw == nil {
+		return false
+	}
+	id, err := os.ReadFile(filepath.Join(asoundDir, "card"+hw[1], "usbid"))
+	return err == nil && strings.TrimSpace(string(id)) == filter
+}
+
+// findInputDevice returns the device matching nameFilter (see
+// matchesInputDevice), or the system default when the filter is empty
 func findInputDevice(nameFilter string) (*portaudio.DeviceInfo, error) {
 	if nameFilter == "" {
 		return portaudio.DefaultInputDevice()
@@ -167,7 +256,7 @@ func findInputDevice(nameFilter string) (*portaudio.DeviceInfo, error) {
 
 	lower := strings.ToLower(nameFilter)
 	for _, d := range devices {
-		if d.MaxInputChannels > 0 && strings.Contains(strings.ToLower(d.Name), lower) {
+		if d.MaxInputChannels > 0 && matchesInputDevice(d.Name, lower, "/proc/asound") {
 			return d, nil
 		}
 	}
@@ -238,31 +327,12 @@ func (ar *AudioRecorder) StartRecording(filename string) error {
 	writeWavHeader(file, 0, ar.sampleRate)
 	ar.writer = bufio.NewWriterSize(file, 64*1024)
 
-	// A generous suggested latency sizes PortAudio's ring buffer well above one
-	// read block, otherwise every read races the device and overflows
-	latency := ar.device.DefaultHighInputLatency
-	if latency < InputLatency {
-		latency = InputLatency
-	}
-
-	params := portaudio.StreamParameters{
-		Input: portaudio.StreamDeviceParameters{
-			Device:   ar.device,
-			Channels: NumChannels,
-			Latency:  latency,
-		},
-		SampleRate:      float64(ar.sampleRate),
-		FramesPerBuffer: len(ar.inputBuffer),
-	}
-
-	stream, err := portaudio.OpenStream(params, ar.inputBuffer)
+	stream, err := ar.openStream()
 	if err != nil {
-		return err
-	}
-	ar.stream = stream
-
-	if err := ar.stream.Start(); err != nil {
-		return err
+		// The device may be in the middle of a reset: recordingLoop retries
+		log.Printf("open error: %v", err)
+	} else {
+		ar.stream = stream
 	}
 
 	ar.recording = true
@@ -286,11 +356,7 @@ func (ar *AudioRecorder) StopRecording() error {
 
 	<-ar.doneChan
 
-	if ar.stream != nil {
-		ar.stream.Stop()
-		ar.stream.Close()
-		ar.stream = nil
-	}
+	ar.closeStream()
 
 	if ar.outputFile != nil {
 		if err := ar.writer.Flush(); err != nil {
@@ -313,26 +379,93 @@ func (ar *AudioRecorder) Duration() float64 {
 	return float64(ar.dataSize) / float64(ar.sampleRate*NumChannels*BitsPerSample/8)
 }
 
+// waitForSamples polls until a whole block can be read without blocking.
+// Pa_ReadStream never returns once the device is gone, so it must not be
+// called before the samples are there. Returns false when asked to stop
+func (ar *AudioRecorder) waitForSamples() (bool, error) {
+	deadline := time.Now().Add(InputStallTimeout)
+	for {
+		select {
+		case <-ar.stopChan:
+			return false, nil
+		default:
+		}
+
+		available, err := ar.stream.AvailableToRead()
+		if err != nil && err != portaudio.InputOverflowed {
+			return false, err
+		}
+		if err == nil && available >= len(ar.inputBuffer) {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Errorf("no samples for %v", InputStallTimeout)
+		}
+		time.Sleep(InputPollInterval)
+	}
+}
+
+// reopenStream retries until the device is back. Returns false when asked to
+// stop or when the attempts have run out
+func (ar *AudioRecorder) reopenStream(attempts *int) bool {
+	for *attempts < InputMaxReopens {
+		*attempts++
+		select {
+		case <-ar.stopChan:
+			return false
+		case <-time.After(InputReopenDelay):
+		}
+
+		stream, err := ar.openStream()
+		if err == nil {
+			ar.stream = stream
+			log.Printf("input stream reopened, attempt %d", *attempts)
+			return true
+		}
+		log.Printf("reopen error: %v", err)
+	}
+	log.Print("input device did not come back, giving up")
+	return false
+}
+
 func (ar *AudioRecorder) recordingLoop() {
 	defer close(ar.doneChan)
 
 	pcm := make([]byte, len(ar.inputBuffer)*BitsPerSample/8)
+	reopens := 0
+
+	if ar.stream == nil && !ar.reopenStream(&reopens) {
+		return
+	}
 
 	for {
 		select {
 		case <-ar.stopChan:
 			return
 		default:
-			if err := ar.stream.Read(); err != nil {
+			ready, err := ar.waitForSamples()
+			if err == nil && !ready {
+				return
+			}
+			if err == nil {
+				err = ar.stream.Read()
+			}
+			if err == portaudio.InputOverflowed {
 				// An overflow only means PortAudio dropped some frames while we
 				// were busy; the stream stays usable, so keep the take going
 				// instead of silently ending up with an empty WAV
 				log.Printf("stream read error: %v", err)
-				if err == portaudio.InputOverflowed {
-					continue
-				}
-				return
+				continue
 			}
+			if err != nil {
+				log.Printf("input stream lost: %v, reopening", err)
+				ar.closeStream()
+				if !ar.reopenStream(&reopens) {
+					return
+				}
+				continue
+			}
+			reopens = 0
 
 			for i, sample := range ar.inputBuffer {
 				if sample > 1 {
